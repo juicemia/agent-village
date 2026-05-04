@@ -105,6 +105,100 @@ VILLAGE_REDACT_PROMPTS=1 node server.js
 - **Identity**: the leaderboard ranks by OS username (`os.userInfo().username`). Hostnames are shown alongside.
 - **Don't run a publisher and the hub on the same machine** — both will surface the same local sessions. The hub already discovers its own.
 
+## Run at login (launchd)
+
+Keep your publisher (or hub) running in the background, surviving terminal-window closes and reboots, by installing it as a per-user macOS LaunchAgent. No `sudo` required. The four shell scripts in `scripts/` cover the full lifecycle.
+
+### Prerequisites
+
+- macOS (LaunchAgents are the macOS-native way to run something at login).
+- `node` somewhere on your system — Homebrew, the official installer, or nvm all work. The wrapper resolves it at run time.
+- The repo cloned to a **persistent path** (e.g. `~/src/agent-village`). The installer bakes that absolute path into the plist; if you later `mv` the repo, the agent will fail to start until you re-run the installer.
+
+### What's in `scripts/`
+
+| Script | When you run it | What it does |
+| --- | --- | --- |
+| `install-launchd.sh` | Once, at setup | Prompts for mode/hub/token/redact, writes `~/.agent-village/env` (`chmod 600`), drops the plist into `~/Library/LaunchAgents/`, and loads it. |
+| `update.sh` | Whenever you want the latest code | `git pull --ff-only` + `launchctl kickstart`. Warns if the plist template itself changed. |
+| `uninstall-launchd.sh` | If you want it off the machine | `launchctl bootout` + removes the plist. Leaves `~/.agent-village/env` alone (with a hint). |
+| `launch-village.sh` | Never, directly | Wrapper that launchd `exec`'s. Sources the env file, resolves `node`, runs `server.js`. |
+
+There's also `com.agent-village.plist.template` — the LaunchAgent definition with placeholders that the installer fills in.
+
+### Install
+
+From the cloned repo:
+
+```sh
+./scripts/install-launchd.sh
+```
+
+The installer asks four questions:
+
+1. **Mode** — `publish` (default) or `hub`.
+2. **Hub URL** (publish only) — e.g. `http://hub.local:7777` or an `https://` ngrok URL.
+3. **Shared token** — typed secretly. For `hub`, the installer offers to generate one with `openssl rand -hex 32`.
+4. **Hide your prompt text from other villagers?** (`VILLAGE_REDACT_PROMPTS`) — defaults to no.
+
+Re-run with `--force` to overwrite an existing `~/.agent-village/env`.
+
+After the prompts the agent is loaded immediately. You should see a publisher heartbeat in the logs within ~2s.
+
+### What gets installed where
+
+| Path | Contents |
+| --- | --- |
+| `~/.agent-village/env` | Your secrets and config. `chmod 600`. Edit this to change settings. |
+| `~/Library/LaunchAgents/com.agent-village.plist` | LaunchAgent definition. No secrets — only the absolute path to `launch-village.sh` and the log paths. |
+| `~/Library/Logs/agent-village.out.log` | Publisher's stdout (heartbeat lines, hub-reachable status). |
+| `~/Library/Logs/agent-village.err.log` | Publisher's stderr. Should normally be empty. |
+
+### Day to day
+
+```sh
+# Status (state, pid, last exit, etc.)
+launchctl print gui/$(id -u)/com.agent-village
+
+# Tail logs
+tail -f ~/Library/Logs/agent-village.out.log ~/Library/Logs/agent-village.err.log
+
+# Force a restart
+launchctl kickstart -k gui/$(id -u)/com.agent-village
+```
+
+The agent restarts itself on crash but **not** on a clean exit, so a manual `launchctl kickstart -k` (or `pkill node`) is a safe way to reload during development.
+
+### Change settings
+
+Edit `~/.agent-village/env` (e.g. switch hubs, toggle `VILLAGE_REDACT_PROMPTS`, override `PORT`), then:
+
+```sh
+launchctl kickstart -k gui/$(id -u)/com.agent-village
+```
+
+### Update the code
+
+```sh
+./scripts/update.sh
+```
+
+`git pull --ff-only` then kickstart. If the plist template changed upstream, the script tells you to re-run `install-launchd.sh` to apply the new plist (your env file is preserved).
+
+### Uninstall
+
+```sh
+./scripts/uninstall-launchd.sh
+```
+
+Unloads the agent and removes the plist. `~/.agent-village/env` is preserved in case you still want it for foreground runs — `rm ~/.agent-village/env` if you want the token gone too.
+
+### Caveats
+
+- **Moving the repo breaks the agent.** The plist hard-codes the absolute path to `launch-village.sh`. If you relocate the clone, re-run `install-launchd.sh` from the new location.
+- **nvm.** If `node` is from nvm, the wrapper sources `~/.nvm/nvm.sh` to find it. After `nvm install` bumps your default version, the next kickstart picks up the new node. If autodetection ever fails (e.g. `nvm.sh` is in a non-default path), set `VILLAGE_NODE_BIN=/abs/path/to/node` in `~/.agent-village/env`.
+- **Don't run the daemon and a foreground `node server.js` together** on the same machine — both will publish the same local sessions. The hub dedupes by `globalId`, so it's not catastrophic, just wasteful.
+
 ## How it works
 
 - **Claude sessions** are read from `~/.claude/sessions/<PID>.json` (live metadata Claude Code itself writes) and `~/.claude/projects/<slug>/<sessionId>.jsonl` (conversation log).
